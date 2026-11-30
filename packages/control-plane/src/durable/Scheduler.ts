@@ -34,7 +34,6 @@ import { advance, validateGraph, type StepState, type ValidatedGraph } from '../
 import { nextRun } from '../cron';
 import { pushEvent } from '../events';
 
-const TICK_MS = 60_000;
 const RETRY_BACKOFF_MS = 30_000;
 const METRICS_RETENTION_MS = 8 * 86_400_000;
 const ALERTS_RETENTION_MS = 7 * 86_400_000;
@@ -42,8 +41,6 @@ const AUDIT_RETENTION_MS = 30 * 86_400_000;
 const RUNS_RETENTION_MS = 60 * 86_400_000;
 
 export class Scheduler {
-  private lastPrune = 0;
-
   constructor(private state: DurableObjectState, private env: Env) {}
 
   async fetch(request: Request): Promise<Response> {
@@ -71,11 +68,12 @@ export class Scheduler {
   }
 
   async alarm(): Promise<void> {
-    try {
-      await this.tick();
-    } finally {
-      await this.state.storage.setAlarm(Date.now() + TICK_MS);
-    }
+    // One-shot only: the per-minute Workers cron trigger (index.ts scheduled)
+    // is the authoritative tick driver. Re-arming here as well meant the
+    // scheduler ran every tick twice (~2880 DO wakes/day), which is what kept
+    // idle Durable Object duration at ~260 GB-s/day. /kick still uses an alarm
+    // to get a single early tick right after deploy.
+    await this.tick();
   }
 
   // ─── Tick: cron firing + retry dispatch + pruning ─────────────────────
@@ -111,9 +109,13 @@ export class Scheduler {
       }
     }
 
-    // 3. Hourly retention sweep (all bounded, index/PK-assisted deletes)
-    if (now - this.lastPrune > 3_600_000) {
-      this.lastPrune = now;
+    // 3. Hourly retention sweep (all bounded, index/PK-assisted deletes).
+    // The marker lives in DO storage, not in memory: this object is evicted
+    // between ticks, so an in-memory timestamp reset to 0 on every wake and
+    // the sweep ran on all four tables once a minute instead of once an hour.
+    const lastPrune = (await this.state.storage.get<number>('lastPrune')) ?? 0;
+    if (now - lastPrune > 3_600_000) {
+      await this.state.storage.put('lastPrune', now);
       await pruneMetrics(this.env.DB, METRICS_RETENTION_MS);
       await pruneAlerts(this.env.DB, ALERTS_RETENTION_MS);
       await pruneAudit(this.env.DB, AUDIT_RETENTION_MS);
