@@ -31,17 +31,20 @@ export class AgentSession {
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const nodeId = await this.state.storage.get<string>("nodeId") ?? "";
-    await touchNode(this.env.DB, nodeId);
     if (typeof message === 'string') {
       let msg: { t: string; d?: unknown };
       try { msg = JSON.parse(message); } catch { return; }
-      await this.handleAgentMessage(nodeId, msg);
+      await this.handleAgentMessage(ws, nodeId, msg);
     } else if (message instanceof ArrayBuffer) {
       await this.handleAgentBinary(nodeId, new Uint8Array(message));
     }
   }
 
-  async webSocketClose(_ws: WebSocket, code: number, reason: string, _wasClean: boolean): Promise<void> {
+  async webSocketClose(ws: WebSocket, code: number, reason: string, _wasClean: boolean): Promise<void> {
+    // A newer connection supersedes this one: its AgentSession already adopted
+    // the node, so don't flip the node back to offline from the stale socket.
+    const stillOpen = this.state.getWebSockets('agent').filter((s) => s !== ws);
+    if (stillOpen.length > 0) return;
     await this.onAgentDisconnected(reason || 'closed', code === 4002);
   }
 
@@ -137,7 +140,9 @@ export class AgentSession {
     this.state.acceptWebSocket(pair[1], ['agent']);
     await this.state.storage.put('nodeId', nodeId);
     await this.state.storage.put('lastSeen', Date.now());
-    await this.handleAgentConnected(nodeId);
+    // The node is only marked online once AUTH succeeds (see handleAgentMessage);
+    // the watchdog is armed here so a socket that never authenticates is reaped.
+    await this.state.storage.setAlarm(Date.now() + HEARTBEAT_STALE_MS);
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
@@ -155,9 +160,32 @@ export class AgentSession {
     }
   }
 
-  private async handleAgentMessage(nodeId: string, msg: { t: string; d?: unknown }): Promise<void> {
+  private async handleAgentMessage(ws: WebSocket, nodeId: string, msg: { t: string; d?: unknown }): Promise<void> {
     switch (msg.t) {
+      case AgentMsg.AUTH: {
+        // First frame after the upgrade. The token was already checked during
+        // the upgrade, but re-verify here and reply AUTH_OK — without it the
+        // agent blocks in awaitAuth and the edge eventually closes the socket.
+        const d = msg.d as { token?: string; version?: string };
+        const authed = d?.token ? await verifyNodeToken(this.env.AUTH_SECRET, d.token) : null;
+        if (!authed || (nodeId && authed !== nodeId)) {
+          try { ws.send(JSON.stringify(envelope(AgentMsg.AUTH_ERR, { error: 'invalid token' }))); } catch { /* closed */ }
+          try { ws.close(4001, 'auth failed'); } catch { /* closed */ }
+          return;
+        }
+        if (!nodeId) {
+          nodeId = authed;
+          await this.state.storage.put('nodeId', authed);
+        }
+        ws.send(JSON.stringify(envelope(AgentMsg.AUTH_OK, { nodeId: authed, heartbeatSec: 15, metricsSec: 30 })));
+        await this.handleAgentConnected(authed);
+        break;
+      }
       case AgentMsg.HEARTBEAT:
+        // heartbeat is the liveness signal the alarm watchdog reads; refresh
+        // both the DO storage marker and the D1 "last seen" column here rather
+        // than on every frame (exec streaming would otherwise hammer D1).
+        await this.state.storage.put('lastSeen', Date.now());
         await touchNode(this.env.DB, nodeId);
         break;
       case AgentMsg.METRICS: {
