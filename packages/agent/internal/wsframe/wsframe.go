@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -80,43 +81,61 @@ func Dial(rawURL string, insecureSkipVerify bool, header http.Header, proxyURL s
 	var conn net.Conn
 	if proxyURL != "" {
 		pu, err := url.Parse(proxyURL)
-		if err != nil || (pu.Scheme != "http" && pu.Scheme != "https") {
-			return nil, fmt.Errorf("bad proxy url %q (only http:// proxies are supported)", proxyURL)
-		}
-		proxyHostPort := pu.Host
-		if pu.Port() == "" {
-			proxyHostPort = net.JoinHostPort(pu.Hostname(), "80")
-		}
-		d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-		conn, err = d.Dial("tcp", proxyHostPort)
 		if err != nil {
-			return nil, fmt.Errorf("proxy dial: %w", err)
+			return nil, fmt.Errorf("bad proxy url %q", proxyURL)
 		}
-		req := "CONNECT " + hostPort + " HTTP/1.1\r\nHost: " + hostPort + "\r\n"
-		if pu.User != nil {
-			if pass, ok := pu.User.Password(); ok {
-				auth := base64.StdEncoding.EncodeToString([]byte(pu.User.Username() + ":" + pass))
-				req += "Proxy-Authorization: Basic " + auth + "\r\n"
+		if pu.Scheme == "socks5" || pu.Scheme == "socks5h" {
+			// SOCKS5 hands the hostname to the proxy so it resolves remotely.
+			// Needed where local DNS is poisoned / fake-ip is in play and an
+			// HTTP CONNECT tunnel would dial the wrong address.
+			proxyHostPort := pu.Host
+			if pu.Port() == "" {
+				proxyHostPort = net.JoinHostPort(pu.Hostname(), "1080")
 			}
+			conn, err = socks5Dial(proxyHostPort, hostPort, deadline)
+			if err != nil {
+				return nil, fmt.Errorf("socks5 dial: %w", err)
+			}
+			// fall through to the shared TLS + upgrade path below
+		} else {
+			if pu.Scheme != "http" && pu.Scheme != "https" {
+				return nil, fmt.Errorf("bad proxy url %q (only http:// and socks5:// proxies are supported)", proxyURL)
+			}
+			proxyHostPort := pu.Host
+			if pu.Port() == "" {
+				proxyHostPort = net.JoinHostPort(pu.Hostname(), "80")
+			}
+			d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+			conn, err = d.Dial("tcp", proxyHostPort)
+			if err != nil {
+				return nil, fmt.Errorf("proxy dial: %w", err)
+			}
+			req := "CONNECT " + hostPort + " HTTP/1.1\r\nHost: " + hostPort + "\r\n"
+			if pu.User != nil {
+				if pass, ok := pu.User.Password(); ok {
+					auth := base64.StdEncoding.EncodeToString([]byte(pu.User.Username() + ":" + pass))
+					req += "Proxy-Authorization: Basic " + auth + "\r\n"
+				}
+			}
+			req += "\r\n"
+			conn.SetDeadline(deadline)
+			if _, err := conn.Write([]byte(req)); err != nil {
+				conn.Close()
+				return nil, fmt.Errorf("proxy connect write: %w", err)
+			}
+			br := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(br, &http.Request{Method: "CONNECT", URL: &url.URL{Host: hostPort}, Host: hostPort})
+			if err != nil {
+				conn.Close()
+				return nil, fmt.Errorf("proxy connect read: %w", err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				conn.Close()
+				return nil, fmt.Errorf("proxy CONNECT refused: %s", resp.Status)
+			}
+			// put any buffered bytes back in front of the stream
+			conn = &bufferedConn{Conn: conn, r: br}
 		}
-		req += "\r\n"
-		conn.SetDeadline(deadline)
-		if _, err := conn.Write([]byte(req)); err != nil {
-			conn.Close()
-			return nil, fmt.Errorf("proxy connect write: %w", err)
-		}
-		br := bufio.NewReader(conn)
-		resp, err := http.ReadResponse(br, &http.Request{Method: "CONNECT", URL: &url.URL{Host: hostPort}, Host: hostPort})
-		if err != nil {
-			conn.Close()
-			return nil, fmt.Errorf("proxy connect read: %w", err)
-		}
-		if resp.StatusCode != http.StatusOK {
-			conn.Close()
-			return nil, fmt.Errorf("proxy CONNECT refused: %s", resp.Status)
-		}
-		// put any buffered bytes back in front of the stream
-		conn = &bufferedConn{Conn: conn, r: br}
 	} else {
 		d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
 		var err error
@@ -292,7 +311,7 @@ func (c *Conn) readFrame() (Opcode, []byte, error) {
 }
 
 // WriteText / WriteBinary send complete (unfragmented) data frames.
-func (c *Conn) WriteText(data []byte) error  { return c.writeFrame(OpText, data, false) }
+func (c *Conn) WriteText(data []byte) error   { return c.writeFrame(OpText, data, false) }
 func (c *Conn) WriteBinary(data []byte) error { return c.writeFrame(OpBinary, data, false) }
 
 // Close sends a close frame and shuts down the connection.
@@ -368,3 +387,83 @@ func (c *Conn) writeFrame(op Opcode, payload []byte, control bool) error {
 
 // RemoteAddr exposes the underlying connection address (diagnostics).
 func (c *Conn) RemoteAddr() string { return c.conn.RemoteAddr().String() }
+
+// socks5Dial opens a CONNECT tunnel through a SOCKS5 proxy (RFC 1928), passing
+// the target hostname as a domain-name address so the proxy resolves it. This
+// matters where local DNS is poisoned or a fake-ip resolver is in use: an HTTP
+// CONNECT tunnel would hand the proxy a hostname too, but some clients resolve
+// locally first and then dial the polluted address.
+func socks5Dial(proxyAddr, target string, deadline time.Time) (net.Conn, error) {
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		return nil, fmt.Errorf("bad target %q: %w", target, err)
+	}
+	port, perr := strconv.Atoi(portStr)
+	if perr != nil || port <= 0 || port > 65535 {
+		return nil, fmt.Errorf("bad target port %q", portStr)
+	}
+	if len(host) > 255 {
+		return nil, fmt.Errorf("target host too long for socks5: %q", host)
+	}
+	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	c, derr := d.Dial("tcp", proxyAddr)
+	if derr != nil {
+		return nil, fmt.Errorf("dial proxy: %w", derr)
+	}
+	c.SetDeadline(deadline)
+	fail := func(e error) (net.Conn, error) {
+		c.Close()
+		return nil, e
+	}
+
+	// greeting: version 5, one method offered, "no auth required"
+	if _, werr := c.Write([]byte{0x05, 0x01, 0x00}); werr != nil {
+		return fail(fmt.Errorf("greeting write: %w", werr))
+	}
+	greeting := make([]byte, 2)
+	if _, rerr := io.ReadFull(c, greeting); rerr != nil {
+		return fail(fmt.Errorf("greeting read: %w", rerr))
+	}
+	if greeting[0] != 0x05 || greeting[1] != 0x00 {
+		return fail(fmt.Errorf("socks5 auth method rejected (ver=%d method=%d)", greeting[0], greeting[1]))
+	}
+
+	// request: CONNECT, address type 0x03 (domain name)
+	req := []byte{0x05, 0x01, 0x00, 0x03, byte(len(host))}
+	req = append(req, host...)
+	req = append(req, byte(port>>8), byte(port&0xff))
+	if _, werr := c.Write(req); werr != nil {
+		return fail(fmt.Errorf("request write: %w", werr))
+	}
+
+	head := make([]byte, 4)
+	if _, rerr := io.ReadFull(c, head); rerr != nil {
+		return fail(fmt.Errorf("reply read: %w", rerr))
+	}
+	if head[0] != 0x05 {
+		return fail(fmt.Errorf("unexpected socks5 version %d", head[0]))
+	}
+	if head[1] != 0x00 {
+		return fail(fmt.Errorf("socks5 connect failed with code %d", head[1]))
+	}
+	skip := 0
+	switch head[3] {
+	case 0x01:
+		skip = 4 + 2
+	case 0x04:
+		skip = 16 + 2
+	case 0x03:
+		l := make([]byte, 1)
+		if _, rerr := io.ReadFull(c, l); rerr != nil {
+			return fail(fmt.Errorf("reply addr read: %w", rerr))
+		}
+		skip = int(l[0]) + 2
+	default:
+		return fail(fmt.Errorf("unexpected socks5 address type %d", head[3]))
+	}
+	if _, rerr := io.ReadFull(c, make([]byte, skip)); rerr != nil {
+		return fail(fmt.Errorf("reply tail read: %w", rerr))
+	}
+	c.SetDeadline(time.Time{})
+	return c, nil
+}
