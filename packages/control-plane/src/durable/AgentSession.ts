@@ -11,7 +11,7 @@ import { verifyNodeToken } from '../crypto';
 import { pushEvent } from '../events';
 import { raiseAlert } from '../webhook';
 
-const HEARTBEAT_STALE_MS = 75_000;
+const HEARTBEAT_STALE_MS = 180_000;
 const LOG_ARCHIVE_THRESHOLD = 64_000;
 const INLINE_TAIL = 8_000;
 const enc = new TextEncoder();
@@ -182,11 +182,11 @@ export class AgentSession {
         break;
       }
       case AgentMsg.HEARTBEAT:
-        // heartbeat is the liveness signal the alarm watchdog reads; refresh
-        // both the DO storage marker and the D1 "last seen" column here rather
-        // than on every frame (exec streaming would otherwise hammer D1).
+        // Liveness marker for the alarm watchdog. Deliberately storage-only:
+        // a hibernated DO is re-instantiated for every message, and a D1 write
+        // here dominated the per-heartbeat wake cost. D1's last_seen is kept
+        // fresh by METRICS instead, which already writes to D1.
         await this.state.storage.put('lastSeen', Date.now());
-        await touchNode(this.env.DB, nodeId);
         break;
       case AgentMsg.METRICS: {
         const m = msg.d as MetricsPayload;
@@ -198,7 +198,10 @@ export class AgentSession {
           netInBps: m.netInBps, netOutBps: m.netOutBps,
           load1: m.load1 ?? null, procs: m.procs ?? null, uptimeSec: m.uptimeSec,
         });
-        pushEvent(this.env, { type: 'metrics', data: { nodeId, metrics: m } });
+        // Metrics are NOT pushed to EventsHub: a hibernated DO is re-created
+        // for every message, and fanning each sample out to a second DO kept
+        // this invocation alive for ~10s. The dashboard reads samples from D1
+        // over the metrics API instead.
         break;
       }
       case AgentMsg.EXEC_STREAM: {

@@ -26,8 +26,8 @@ import (
 )
 
 const (
-	defaultHeartbeatSec = 15
-	defaultMetricsSec   = 30
+	defaultHeartbeatSec = 60
+	defaultMetricsSec   = 120
 )
 
 // Agent wires everything together.
