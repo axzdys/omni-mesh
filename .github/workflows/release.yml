@@ -1,0 +1,53 @@
+name: Release Agent Binaries
+
+# Cutting a v* tag builds the agent for every supported platform and attaches
+# the binaries (plus the installer and checksums) to a GitHub Release, so nodes
+# can be installed with a single curl instead of copying files around.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Build agent binaries
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          cd packages/agent
+          mkdir -p ../../release
+          build() {
+            echo "building $3 (${1}/${2}) version=${VERSION}"
+            CGO_ENABLED=0 GOOS="$1" GOARCH="$2" \
+              go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
+              -o "../../release/$3" ./cmd/omni-agent
+          }
+          build linux amd64 omni-agent-linux-amd64
+          build linux arm64 omni-agent-linux-arm64
+          build windows amd64 omni-agent-windows-amd64.exe
+          cd ../../release
+          sha256sum ./* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: OmniMesh ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            release/omni-agent-linux-amd64
+            release/omni-agent-linux-arm64
+            release/omni-agent-windows-amd64.exe
+            release/SHA256SUMS
+            install.sh
