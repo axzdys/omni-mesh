@@ -283,6 +283,27 @@ export async function rollupMetrics(db: DB, sinceMs: number): Promise<void> {
     .run();
 }
 
+/**
+ * Bring the rollup up to date on demand, right before a long-range chart is
+ * served. Aggregating in the background costs rows around the clock even when
+ * nobody is looking; doing it here means the spend tracks actual usage, and the
+ * raw samples are still there to catch up from when someone opens the page.
+ * A stale check costs a single indexed row read.
+ */
+export async function ensureRollupFresh(db: DB, nodeId: string, range: MetricsRange): Promise<void> {
+  if (range === '1h') return; // 1h reads raw samples directly
+  const floor = Date.now() - (RANGE_MS[range] ?? RANGE_MS['1h']);
+  const row = await db
+    .prepare('SELECT MAX(bucket_ts) AS latest FROM metrics_rollup WHERE node_id = ? AND bucket_ts >= ?')
+    .bind(nodeId, floor)
+    .first<{ latest: number | null }>();
+  const latest = row?.latest ?? 0;
+  if (latest > 0 && Date.now() - latest < ROLLUP_BUCKET_MS + 60_000) return; // already current
+  // Re-aggregate from just before the last known bucket so a partial edge is
+  // corrected rather than left half-filled.
+  await rollupMetrics(db, Math.max(latest - ROLLUP_BUCKET_MS, floor));
+}
+
 export async function pruneMetricsRollup(db: DB, keepMs: number): Promise<void> {
   await db.prepare('DELETE FROM metrics_rollup WHERE bucket_ts < ?').bind(Date.now() - keepMs).run();
 }

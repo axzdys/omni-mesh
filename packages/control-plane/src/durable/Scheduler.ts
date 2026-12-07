@@ -20,8 +20,6 @@ import {
   nodesMatchingTarget,
   pruneMetrics,
   pruneMetricsRollup,
-  rollupMetrics,
-  ROLLUP_BUCKET_MS,
   pruneAlerts,
   pruneAudit,
   pruneWorkflowRuns,
@@ -112,21 +110,11 @@ export class Scheduler {
       }
     }
 
-    // 3. Five-minute metric rollup (feeds the 24h/7d charts so they never
-    // scan raw samples again — raw rows are what blew the daily D1 read budget)
-    const lastRollup = (await this.state.storage.get<number>('lastRollup')) ?? 0;
-    if (now - lastRollup >= ROLLUP_BUCKET_MS) {
-      // stamp only after the aggregation lands: a failed pass must be retried
-      // on the next tick (once a minute) rather than after a full bucket
-      try {
-        await rollupMetrics(this.env.DB, now - 2 * ROLLUP_BUCKET_MS);
-        await this.state.storage.put('lastRollup', now);
-      } catch (e) {
-        console.error('[rollup] failed:', e instanceof Error ? e.message : String(e));
-      }
-    }
+    // Metric rollups are NOT built here any more: they are refreshed on demand
+    // by GET /api/metrics/:id (see ensureRollupFresh) so that an idle instance
+    // costs nothing beyond the cron ticks above.
 
-    // 4. Hourly retention sweep (all bounded, index/PK-assisted deletes).
+    // 3. Hourly retention sweep (all bounded, index/PK-assisted deletes).
     // The marker lives in DO storage, not in memory: this object is evicted
     // between ticks, so an in-memory timestamp reset to 0 on every wake and
     // the sweep ran on all four tables once a minute instead of once an hour.

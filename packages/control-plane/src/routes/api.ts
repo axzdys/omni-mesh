@@ -7,6 +7,7 @@ import {
   getNode,
   listNodes,
   queryMetrics,
+  ensureRollupFresh,
   deleteRegKey,
   insertRegKey,
   listRegKeys,
@@ -115,7 +116,11 @@ apiRoutes.delete('/nodes/:id', async (c) => {
 
 apiRoutes.get('/metrics/:nodeId', async (c) => {
   const range = (c.req.query('range') ?? '1h') as '1h' | '24h' | '7d';
-  const points = await queryMetrics(c.env.DB, c.req.param('nodeId'), range);
+  const nodeId = c.req.param('nodeId');
+  // Long-range charts are served from the rollup; refresh it here so the work
+  // only happens while someone is actually looking at the page.
+  await ensureRollupFresh(c.env.DB, nodeId, range);
+  const points = await queryMetrics(c.env.DB, nodeId, range);
   const latest = await latestMetricsFor(c, c.req.param('nodeId'));
   return ok({ range, points, latest });
 });
