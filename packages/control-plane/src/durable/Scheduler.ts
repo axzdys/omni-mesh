@@ -51,6 +51,12 @@ export class Scheduler {
       if (!existing) await this.state.storage.setAlarm(Date.now() + 2_000);
       return new Response('ok');
     }
+    if (url.pathname === '/invalidate') {
+      // Cron jobs or the retry queue changed: drop the cached due stamps so
+      // the next tick consults D1 again instead of trusting a stale watermark.
+      await this.state.storage.delete(['nextCronAt', 'nextRetryAt']);
+      return new Response('ok');
+    }
     if (url.pathname === '/tick') {
       await this.tick();
       return new Response('ok');
@@ -82,42 +88,8 @@ export class Scheduler {
   private async tick(): Promise<void> {
     const now = Date.now();
 
-    // 1. Due cron jobs
-    const due = await listCronJobs(this.env.DB, now);
-    for (const job of due) {
-      const next = nextRun(job.expr, now);
-      await updateCronNextRun(this.env.DB, job.id, next, now);
-      await this.fireCronJob(job.id, job.expr, job.name);
-    }
-
-    // 2. Queued tasks whose retry deadline arrived
-    const queued = await this.env.DB
-      .prepare(`SELECT * FROM exec_tasks WHERE status = 'queued' AND retry_at IS NOT NULL AND retry_at <= ?`)
-      .bind(now)
-      .all();
-    for (const t of (queued.results ?? []) as { id: string; node_id: string; script: string; lang: string; env_enc: string; timeout_ms: number }[]) {
-      const outcome = await dispatchTask(this.env, t, this.env.AUTH_SECRET);
-      if (outcome === 'offline') {
-        const task = await getTask(this.env.DB, t.id);
-        if (task && task.attempts < 3) {
-          await this.env.DB
-            .prepare(`UPDATE exec_tasks SET retry_at = ? WHERE id = ?`)
-            .bind(now + RETRY_BACKOFF_MS, t.id)
-            .run();
-        } else {
-          await finishTask(this.env.DB, t.id, { status: 'failed', exitCode: null, error: 'agent offline' });
-        }
-      }
-    }
-
-    // Metric rollups are NOT built here any more: they are refreshed on demand
-    // by GET /api/metrics/:id (see ensureRollupFresh) so that an idle instance
-    // costs nothing beyond the cron ticks above.
-
-    // 3. Hourly retention sweep (all bounded, index/PK-assisted deletes).
-    // The marker lives in DO storage, not in memory: this object is evicted
-    // between ticks, so an in-memory timestamp reset to 0 on every wake and
-    // the sweep ran on all four tables once a minute instead of once an hour.
+    // Retention sweep runs first: it must happen even when nothing is due, so
+    // it sits ahead of the idle fast path. Bounded deletes, once an hour.
     const lastPrune = (await this.state.storage.get<number>('lastPrune')) ?? 0;
     if (now - lastPrune > 3_600_000) {
       await this.state.storage.put('lastPrune', now);
@@ -126,6 +98,54 @@ export class Scheduler {
       await pruneAlerts(this.env.DB, ALERTS_RETENTION_MS);
       await pruneAudit(this.env.DB, AUDIT_RETENTION_MS);
       await pruneWorkflowRuns(this.env.DB, RUNS_RETENTION_MS);
+    }
+
+    // Idle fast path. Watermarks are cached in DO storage: 0 = unknown (must
+    // look), -1 = nothing scheduled (never due), >0 = earliest due timestamp.
+    // When both are cached and not yet due, this tick reads no D1 rows at all —
+    // the platform still pokes us every minute, but an idle instance is free.
+    const nextCronAt = (await this.state.storage.get<number>('nextCronAt')) ?? 0;
+    const nextRetryAt = (await this.state.storage.get<number>('nextRetryAt')) ?? 0;
+    const cronDue = nextCronAt === 0 || (nextCronAt > 0 && now >= nextCronAt);
+    const retryDue = nextRetryAt === 0 || (nextRetryAt > 0 && now >= nextRetryAt);
+    if (!cronDue && !retryDue) return;
+
+    if (cronDue) {
+      const due = await listCronJobs(this.env.DB, now);
+      for (const job of due) {
+        const next = nextRun(job.expr, now);
+        await updateCronNextRun(this.env.DB, job.id, next, now);
+        await this.fireCronJob(job.id, job.expr, job.name);
+      }
+      const nr = await this.env.DB
+        .prepare('SELECT MIN(next_run) AS n FROM cron_jobs WHERE enabled = 1 AND next_run IS NOT NULL')
+        .first<{ n: number | null }>();
+      await this.state.storage.put('nextCronAt', nr?.n ?? -1);
+    }
+
+    if (retryDue) {
+      const queued = await this.env.DB
+        .prepare(`SELECT * FROM exec_tasks WHERE status = 'queued' AND retry_at IS NOT NULL AND retry_at <= ?`)
+        .bind(now)
+        .all();
+      for (const t of (queued.results ?? []) as { id: string; node_id: string; script: string; lang: string; env_enc: string; timeout_ms: number }[]) {
+        const outcome = await dispatchTask(this.env, t, this.env.AUTH_SECRET);
+        if (outcome === 'offline') {
+          const task = await getTask(this.env.DB, t.id);
+          if (task && task.attempts < 3) {
+            await this.env.DB
+              .prepare(`UPDATE exec_tasks SET retry_at = ? WHERE id = ?`)
+              .bind(now + RETRY_BACKOFF_MS, t.id)
+              .run();
+          } else {
+            await finishTask(this.env.DB, t.id, { status: 'failed', exitCode: null, error: 'agent offline' });
+          }
+        }
+      }
+      const nr = await this.env.DB
+        .prepare(`SELECT MIN(retry_at) AS n FROM exec_tasks WHERE status = 'queued' AND retry_at IS NOT NULL`)
+        .first<{ n: number | null }>();
+      await this.state.storage.put('nextRetryAt', nr?.n ?? -1);
     }
   }
 
@@ -354,6 +374,7 @@ export class Scheduler {
           status: 'queued',
           attempts: task.attempts,
         });
+        await this.state.storage.put('nextRetryAt', Date.now() + RETRY_BACKOFF_MS);
         pushEvent(this.env, {
           type: 'task',
           data: { taskId: retryId, nodeId: task.node_id, status: 'queued' },

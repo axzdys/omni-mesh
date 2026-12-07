@@ -1,10 +1,23 @@
 import { Hono } from 'hono';
 import type { HonoEnv } from '../env';
 import { requireAuth } from '../middleware';
-import { ok, fail, id as newId } from '../util';
+import { ok, fail, id as newId, schedulerStub } from '../util';
 import { listTasks, getTask, finishTask, audit } from '../db';
 import { cancelExecTask } from '../dispatch';
 import { z } from 'zod';
+
+/**
+ * Cron edits change when the scheduler has work to do. It caches the earliest
+ * due timestamp so idle ticks skip D1 entirely — drop that cache on every
+ * mutation, otherwise a newly created job waits for the old watermark.
+ */
+async function invalidateScheduler(env: HonoEnv['Bindings']): Promise<void> {
+  try {
+    await schedulerStub(env).fetch('https://scheduler.internal/invalidate');
+  } catch {
+    /* best effort: the cache expires on its own when the job list changes */
+  }
+}
 
 export const taskRoutes = new Hono<HonoEnv>();
 
@@ -168,6 +181,7 @@ cronRoutes.post('/', async (c) => {
     target: data.name,
     detail: `expr=${data.expr}`,
   });
+  await invalidateScheduler(c.env);
   return ok({ id: jobId });
 });
 
@@ -194,6 +208,7 @@ cronRoutes.put('/:id', async (c) => {
     updated_at: Date.now(),
   });
   await audit(c.env.DB, { actor: c.get('session')!.name, action: 'cron.update', target: data.name });
+  await invalidateScheduler(c.env);
   return ok(null);
 });
 
@@ -201,6 +216,7 @@ cronRoutes.delete('/:id', async (c) => {
   const { deleteCronJob } = await import('../db');
   await deleteCronJob(c.env.DB, c.req.param('id'));
   await audit(c.env.DB, { actor: c.get('session')!.name, action: 'cron.delete', target: c.req.param('id') });
+  await invalidateScheduler(c.env);
   return ok(null);
 });
 
@@ -213,6 +229,7 @@ cronRoutes.post('/:id/toggle', async (c) => {
     target: c.req.param('id'),
     detail: `enabled=${enabled}`,
   });
+  await invalidateScheduler(c.env);
   return ok({ enabled });
 });
 
