@@ -84,6 +84,33 @@ export interface TaskListData {
   tasks: ExecTask[];
 }
 
+export interface TransferStatus {
+  transferId: string;
+  direction: 'upload' | 'download';
+  path: string;
+  status: 'pending' | 'ready' | 'failed';
+  size: number;
+  chunks: number;
+  error: string | null;
+  updatedAt: number;
+}
+
+/**
+ * Transfers are asynchronous: the control plane cannot hold the request open
+ * while an agent streams a file, so the UI polls until the transfer is ready
+ * or failed. ~700ms keeps a 8MB transfer feeling instant without hammering D1.
+ */
+async function waitForTransfer(nodeId: string, transferId: string, timeoutMs = 120_000): Promise<TransferStatus> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const st = await request<TransferStatus>(`/api/nodes/${nodeId}/transfers/${transferId}`);
+    if (st.status === 'ready') return st;
+    if (st.status === 'failed') throw new Error(st.error ?? '传输失败');
+    if (Date.now() > deadline) throw new Error('传输超时（节点未响应）');
+    await new Promise((r) => setTimeout(r, 700));
+  }
+}
+
 export const endpoints = {
   login: (username: string, password: string) =>
     api.post<{ token: string; username: string; role: string }>('/api/auth/login', { username, password }),
@@ -131,10 +158,24 @@ export const endpoints = {
   webhookSettings: () => api.get<{ type: string; telegramChatId: string; genericUrl: string; hasBotToken: boolean; hasSecret: boolean }>('/api/settings/webhook'),
   saveWebhook: (body: Record<string, unknown>) => api.put<null>('/api/settings/webhook', body),
   testWebhook: () => api.post<{ ok: boolean; error?: string }>('/api/settings/webhook/test'),
-  uploadFile: (nodeId: string, path: string, dataB64: string) => api.post<{ received: number }>(`/api/nodes/${nodeId}/files`, { path, dataB64 }),
+  uploadFile: async (nodeId: string, path: string, dataB64: string): Promise<void> => {
+    const started = await request<{ transferId: string }>(`/api/nodes/${nodeId}/transfers`, {
+      method: 'POST',
+      body: JSON.stringify({ path, dataB64 }),
+    });
+    await waitForTransfer(nodeId, started.transferId);
+  },
   downloadFile: async (nodeId: string, path: string): Promise<void> => {
-    const qs = new URLSearchParams({ path, token: getToken() ?? '' });
-    const res = await fetch(`/api/nodes/${nodeId}/files?${qs.toString()}`);
+    const started = await request<{ transferId: string }>(`/api/nodes/${nodeId}/transfers`, {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    });
+    await waitForTransfer(nodeId, started.transferId);
+
+    const token = getToken() ?? '';
+    const res = await fetch(
+      `/api/nodes/${nodeId}/transfers/${started.transferId}/content?token=${encodeURIComponent(token)}`,
+    );
     if (!res.ok) {
       const body = (await res.json().catch(() => ({}))) as { error?: string };
       throw new Error(body.error ?? `HTTP ${res.status}`);
@@ -144,6 +185,7 @@ export const endpoints = {
     a.href = URL.createObjectURL(blob);
     a.download = path.split(/[\\/]/).pop() || 'file';
     a.click();
+    URL.revokeObjectURL(a.href);
   },
 };
 

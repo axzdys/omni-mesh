@@ -111,3 +111,13 @@ export function terminalStub(env: Env, termId: string): DurableObjectStub {
 }
 
 export const AGENT_VERSION = '1.0.0';
+
+/**
+ * R2 key for a single chunk of an agent file transfer.
+ * Layout: xfer/<nodeId>/<transferId>/<seq padded to 4>. Zero padding makes
+ * lexical listing match transfer order, which matters when a caller reads the
+ * chunks back without consulting the transfer meta.
+ */
+export function xferKey(nodeId: string, transferId: string, seq: number): string {
+  return `xfer/${nodeId}/${transferId}/${String(seq).padStart(4, '0')}`;
+}

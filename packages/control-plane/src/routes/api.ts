@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import type { HonoEnv } from '../env';
 import { requireAuth } from '../middleware';
-import { ok, fail, id as newId, agentStub, sha256Hex } from '../util';
+import { ok, fail, json, id as newId, agentStub, sha256Hex, xferKey } from '../util';
 import {
   deleteNode,
   getNode,
@@ -194,36 +194,100 @@ apiRoutes.get('/tasks/:id/log', async (c) => {
   });
 });
 
-apiRoutes.get('/nodes/:id/files', async (c) => {
-  // download a file from the node via FILE_TRANSFER (small files, <8MB)
-  const path = c.req.query('path');
-  if (!path) return fail('path query parameter required', 400);
+/**
+ * File transfers are asynchronous by design: the AgentSession DO is evicted
+ * between websocket messages, so it cannot hold a request open while the agent
+ * streams a file back. A transfer is started here, chunk data lands in R2, and
+ * the caller polls `/transfers/:tid` before fetching `/transfers/:tid/content`.
+ */
+apiRoutes.post('/nodes/:id/transfers', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { path?: string; dataB64?: string };
+  const filePath = (body.path ?? '').trim();
+  if (!filePath) return fail('path is required', 400);
   const nodeId = c.req.param('id');
-  const res = await agentStub(c.env, nodeId).fetch('https://agent.internal/file-download', {
-    method: 'POST',
-    body: JSON.stringify({ path }),
+
+  const isUpload = body.dataB64 !== undefined;
+  if (isUpload && body.dataB64!.length > 11_000_000) return fail('file too large (limit 8MB)', 413);
+
+  const res = await agentStub(c.env, nodeId).fetch(
+    isUpload ? 'https://agent.internal/file-upload' : 'https://agent.internal/file-download',
+    { method: 'POST', body: JSON.stringify(isUpload ? { path: filePath, dataB64: body.dataB64 } : { path: filePath }) },
+  );
+  const out = (await res.json().catch(() => ({}))) as {
+    ok: boolean;
+    transferId?: string;
+    received?: number;
+    error?: string;
+  };
+  if (!out.ok || !out.transferId) return fail(out.error ?? 'transfer could not be started', res.status === 409 ? 409 : 500);
+
+  await audit(c.env.DB, {
+    actor: c.get('session')!.name,
+    action: isUpload ? 'file.upload' : 'file.download',
+    target: filePath,
+    nodeId,
+    detail: `transfer=${out.transferId}`,
   });
-  const body = (await res.json().catch(() => ({}))) as { ok: boolean; dataB64?: string; error?: string };
-  if (!body.ok || !body.dataB64) return fail(body.error ?? 'download failed', 500);
-  const bin = base64ToBytes(body.dataB64);
-  const filename = path.split(/[/\\]/).pop() ?? 'file';
-  return new Response(bin.buffer as ArrayBuffer, {
-    headers: { 'content-type': 'application/octet-stream', 'content-disposition': `attachment; filename="${filename}"` },
+  return json({ ok: true, data: { transferId: out.transferId, received: out.received ?? 0 } }, 202);
+});
+
+apiRoutes.get('/nodes/:id/transfers/:tid', async (c) => {
+  const res = await agentStub(c.env, c.req.param('id')).fetch(
+    `https://agent.internal/file-xfer?id=${encodeURIComponent(c.req.param('tid'))}`,
+  );
+  const body = (await res.json().catch(() => ({}))) as { ok: boolean; data?: Record<string, unknown>; error?: string };
+  if (!body.ok || !body.data) return fail(body.error ?? 'transfer not found', 404);
+  const d = body.data as { direction: string; path: string; status: string; size: number; seq: number; error: string | null; updatedAt: number };
+  return ok({
+    transferId: c.req.param('tid'),
+    direction: d.direction,
+    path: d.path,
+    status: d.status,
+    size: d.size,
+    chunks: d.seq,
+    error: d.error,
+    updatedAt: d.updatedAt,
   });
 });
 
-apiRoutes.post('/nodes/:id/files', async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as { path?: string; dataB64?: string };
-  if (!body.path || !body.dataB64) return fail('path and dataB64 are required', 400);
-  if (body.dataB64.length > 8_000_000) return fail('file too large (limit ~6MB)', 413);
+apiRoutes.get('/nodes/:id/transfers/:tid/content', async (c) => {
   const nodeId = c.req.param('id');
-  const res = await agentStub(c.env, nodeId).fetch('https://agent.internal/file-upload', {
-    method: 'POST',
-    body: JSON.stringify({ path: body.path, dataB64: body.dataB64 }),
+  const tid = c.req.param('tid');
+  const res = await agentStub(c.env, nodeId).fetch(`https://agent.internal/file-xfer?id=${encodeURIComponent(tid)}`);
+  const body = (await res.json().catch(() => ({}))) as {
+    ok: boolean;
+    data?: { status: string; seq: number; path: string };
+    error?: string;
+  };
+  if (!body.ok || !body.data) return fail(body.error ?? 'transfer not found', 404);
+  if (body.data.status !== 'ready') return fail(`transfer is ${body.data.status}`, 409);
+
+  const chunks = body.data.seq;
+  const bucket = c.env.LOGS;
+  let next = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (next >= chunks) {
+        controller.close();
+        return;
+      }
+      const obj = await bucket.get(xferKey(nodeId, tid, next));
+      if (!obj) {
+        controller.error(new Error(`missing chunk ${next} of transfer ${tid}`));
+        return;
+      }
+      controller.enqueue(new Uint8Array(await obj.arrayBuffer()));
+      next += 1;
+    },
   });
-  const out = (await res.json().catch(() => ({}))) as { ok: boolean; received?: number; error?: string };
-  if (!out.ok) return fail(out.error ?? 'upload failed', 500);
-  return ok({ received: out.received });
+
+  const filename = body.data.path.split(/[/\\]/).pop() || tid;
+  return new Response(stream, {
+    headers: {
+      'content-type': 'application/octet-stream',
+      'content-disposition': `attachment; filename="${filename}"`,
+    },
+  });
 });
 
 // ─── Registration keys ───────────────────────────────────────────────────

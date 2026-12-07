@@ -3,9 +3,9 @@
  * Connection persists at Cloudflare's edge; DO evicted between messages.
  * Duration only accrues during message processing wake-ups.
  */
-import { AgentMsg, BinaryKind, envelope, type ExecResultPayload, type ExecStreamPayload, type MetricsPayload, type PtyClosedPayload } from '@omni/shared';
+import { AgentMsg, BinaryKind, envelope, type ExecResultPayload, type ExecStreamPayload, type FileDirection, type FileTransferAckPayload, type MetricsPayload, type PtyClosedPayload } from '@omni/shared';
 import type { Env } from '../env';
-import { logHubStub, schedulerStub, terminalStub, utf8 } from '../util';
+import { id as newId, json, logHubStub, schedulerStub, terminalStub, utf8, xferKey } from '../util';
 import { archiveLog, finishTask, insertMetrics, logKey, markTaskRunning, setNodeStatus, tasksForNodeNeedingFail, touchNode, audit, getNode } from '../db';
 import { verifyNodeToken } from '../crypto';
 import { pushEvent } from '../events';
@@ -17,6 +17,40 @@ const INLINE_TAIL = 8_000;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
+/** Transfer keeps this long after completion before the meta row is dropped. */
+const XFER_META_TTL_MS = 60 * 60_000;
+/** A pending transfer with no progress for this long is considered dead. */
+const XFER_STALE_MS = 120_000;
+/** Hard cap on a single transferred file (matches the API guard). */
+const XFER_MAX_BYTES = 8 * 1024 * 1024;
+/** Agent-side chunk size; also the size used for upload frames. */
+const XFER_CHUNK_BYTES = 256 * 1024;
+
+/**
+ * File transfer state. Held in DO storage, never in instance memory: the
+ * object is evicted between websocket messages, so an in-memory buffer (the
+ * pre-hibernation design) cannot survive a transfer. Chunk payloads go
+ * straight to R2, so a transfer is rebuildable from storage at any point.
+ */
+interface XferMeta {
+  transferId: string;
+  nodeId: string;
+  direction: FileDirection;
+  path: string;
+  status: 'pending' | 'ready' | 'failed';
+  /** download: bytes received so far; upload: declared total size. */
+  size: number;
+  /** next chunk index — only meaningful for downloads. */
+  seq: number;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+function xferMetaKey(transferId: string): string {
+  return `xfer:${transferId}`;
+}
+
 interface PtyBridge {
   ptyId: string;
   cols: number;
@@ -25,7 +59,23 @@ interface PtyBridge {
 }
 
 export class AgentSession {
+  /**
+   * Serialises file-transfer state changes. Hibernation API callbacks are NOT
+   * guaranteed to run one at a time: concurrent webSocketMessage invocations
+   * each read the same chunk counter and overwrite each other's R2 object.
+   */
+  private xferLock: Promise<unknown> = Promise.resolve();
+
   constructor(private state: DurableObjectState, private env: Env) {}
+
+  private withXferLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.xferLock.then(fn, fn);
+    this.xferLock = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
 
   // ─── Hibernation entry points ──────────────────────────────────────────
 
@@ -115,6 +165,13 @@ export class AgentSession {
     if (path === '/file-download' && request.method === 'POST') {
       const { path: filePath } = (await request.json()) as { path: string };
       return this.runFileDownload(filePath);
+    }
+
+    if (path === '/file-xfer' && request.method === 'GET') {
+      const tid = url.searchParams.get('id') ?? '';
+      const meta = await this.loadXfer(tid);
+      if (!meta) return json({ ok: false, error: 'transfer not found' }, 404);
+      return json({ ok: true, data: await this.refreshXfer(meta) });
     }
 
     if (path === '/status' && request.method === 'GET') {
@@ -216,6 +273,11 @@ export class AgentSession {
         await this.onExecResult(nodeId, r);
         break;
       }
+      case AgentMsg.FILE_TRANSFER_ACK: {
+        const ack = msg.d as FileTransferAckPayload;
+        await this.withXferLock(() => this.onFileAck(ack));
+        break;
+      }
       case AgentMsg.PTY_CLOSED: {
         const p = msg.d as PtyClosedPayload;
         const bridges = await this.loadBridges();
@@ -244,6 +306,8 @@ export class AgentSession {
           headers: { 'content-type': 'application/octet-stream' },
         })
         .catch(() => {});
+    } else if (kind === BinaryKind.FILE_CHUNK) {
+      await this.withXferLock(() => this.onFileChunk(channelId, payload));
     }
   }
 
@@ -315,29 +379,142 @@ export class AgentSession {
   // ─── File transfer ─────────────────────────────────────────────────────
 
   private async runFileUpload(filePath: string, dataB64: string): Promise<Response> {
-    if (!this.getAgentSocket()) return new Response(JSON.stringify({ ok: false, error: 'agent offline' }), { status: 409 });
+    if (!this.getAgentSocket()) return json({ ok: false, error: 'agent offline' }, 409);
     const bin = Uint8Array.from(atob(dataB64), (c) => c.charCodeAt(0));
-    const tid = `ft_${Date.now()}`;
-    this.sendToAgent(envelope(AgentMsg.FILE_TRANSFER_REQ, { transferId: tid, direction: 'upload', path: filePath, size: bin.length }));
-    for (let off = 0; off < bin.length; off += 48_000) {
+    if (bin.length > XFER_MAX_BYTES) return json({ ok: false, error: 'file too large (limit 8MB)' }, 413);
+    const meta = await this.beginXfer('upload', filePath, bin.length);
+    this.sendToAgent(envelope(AgentMsg.FILE_TRANSFER_REQ, { transferId: meta.transferId, direction: 'upload', path: filePath, size: bin.length }));
+    for (let off = 0; off < bin.length; off += XFER_CHUNK_BYTES) {
       const ws = this.getAgentSocket();
       if (!ws) break;
-      const idBytes = new TextEncoder().encode(tid);
-      const frame = new Uint8Array(2 + idBytes.length + Math.min(48_000, bin.length - off));
-      frame[0] = 2;
+      const idBytes = utf8(meta.transferId);
+      const len = Math.min(XFER_CHUNK_BYTES, bin.length - off);
+      const frame = new Uint8Array(2 + idBytes.length + len);
+      frame[0] = BinaryKind.FILE_CHUNK;
       frame[1] = idBytes.length;
       frame.set(idBytes, 2);
-      frame.set(bin.subarray(off, off + 48_000), 2 + idBytes.length);
+      frame.set(bin.subarray(off, off + len), 2 + idBytes.length);
       ws.send(frame);
     }
-    return new Response(JSON.stringify({ ok: true, received: bin.length }), { headers: { 'content-type': 'application/json' } });
+    // The agent confirms with FILE_TRANSFER_ACK once the bytes hit disk; the
+    // caller polls /file-xfer. Returning immediately keeps the DO from idling
+    // on an in-memory wait that hibernation would erase anyway.
+    return json({ ok: true, transferId: meta.transferId, received: bin.length }, 202);
   }
 
   private async runFileDownload(filePath: string): Promise<Response> {
-    if (!this.getAgentSocket()) return new Response(JSON.stringify({ ok: false, error: 'agent offline' }), { status: 409 });
-    const tid = `ft_${Date.now()}`;
-    this.sendToAgent(envelope(AgentMsg.FILE_TRANSFER_REQ, { transferId: tid, direction: 'download', path: filePath, size: 0 }));
-    return new Response(JSON.stringify({ ok: true }), { headers: { 'content-type': 'application/json' } });
+    if (!this.getAgentSocket()) return json({ ok: false, error: 'agent offline' }, 409);
+    const meta = await this.beginXfer('download', filePath, 0);
+    this.sendToAgent(envelope(AgentMsg.FILE_TRANSFER_REQ, { transferId: meta.transferId, direction: 'download', path: filePath, size: 0 }));
+    return json({ ok: true, transferId: meta.transferId }, 202);
+  }
+
+  // ─── Transfer state (survives hibernation) ─────────────────────────────
+
+  private async beginXfer(direction: FileDirection, path: string, size: number): Promise<XferMeta> {
+    return this.withXferLock(() => this.beginXferLocked(direction, path, size));
+  }
+
+  private async beginXferLocked(direction: FileDirection, path: string, size: number): Promise<XferMeta> {
+    await this.collectGarbageXfers();
+    const nodeId = await this.state.storage.get<string>('nodeId') ?? '';
+    const now = Date.now();
+    const meta: XferMeta = {
+      transferId: newId('ft'),
+      nodeId,
+      direction,
+      path,
+      status: 'pending',
+      size,
+      seq: 0,
+      error: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await this.saveXfer(meta);
+    return meta;
+  }
+
+  private async loadXfer(transferId: string): Promise<XferMeta | null> {
+    return (await this.state.storage.get<XferMeta>(xferMetaKey(transferId))) ?? null;
+  }
+
+  private async saveXfer(meta: XferMeta): Promise<void> {
+    await this.state.storage.put(xferMetaKey(meta.transferId), meta);
+  }
+
+  /** Lazily fail a transfer whose agent stopped sending; never blocks a read. */
+  private async refreshXfer(meta: XferMeta): Promise<XferMeta> {
+    if (meta.status === 'pending' && Date.now() - meta.updatedAt > XFER_STALE_MS) {
+      meta.status = 'failed';
+      meta.error = 'transfer timed out (no chunks received)';
+      meta.updatedAt = Date.now();
+      await this.saveXfer(meta);
+    }
+    return meta;
+  }
+
+  /** Drop meta rows (and orphaned R2 objects) left over from finished transfers. */
+  private async collectGarbageXfers(): Promise<void> {
+    const all = await this.state.storage.list<XferMeta>({ prefix: 'xfer:' });
+    const cutoff = Date.now() - XFER_META_TTL_MS;
+    for (const [key, meta] of all) {
+      if (meta.status !== 'pending' && meta.updatedAt < cutoff) {
+        await this.state.storage.delete(key);
+        if (meta.direction === 'download') {
+          for (let i = 0; i < meta.seq; i++) {
+            try { await this.env.LOGS.delete(xferKey(meta.nodeId, meta.transferId, i)); } catch { /* best effort */ }
+          }
+        }
+      }
+    }
+  }
+
+  private async onFileChunk(transferId: string, payload: Uint8Array): Promise<void> {
+    const meta = await this.loadXfer(transferId);
+    if (!meta || meta.direction !== 'download' || meta.status !== 'pending') return;
+    if (meta.size + payload.length > XFER_MAX_BYTES) {
+      meta.status = 'failed';
+      meta.error = 'file exceeds the 8MB transfer limit';
+      meta.updatedAt = Date.now();
+      await this.saveXfer(meta);
+      return; // remaining chunks are dropped by the status guard above
+    }
+    // Chunks are ordered by the websocket itself (one socket, serial dispatch),
+    // so a monotonic counter is enough — the wire format carries no sequence.
+    await this.env.LOGS.put(xferKey(meta.nodeId, transferId, meta.seq), payload.slice());
+    meta.seq += 1;
+    meta.size += payload.length;
+    meta.updatedAt = Date.now();
+    await this.saveXfer(meta);
+  }
+
+  private async onFileAck(ack: FileTransferAckPayload): Promise<void> {
+    const meta = await this.loadXfer(ack.transferId);
+    if (!meta || meta.status !== 'pending') return;
+    if (ack.error) {
+      meta.status = 'failed';
+      meta.error = ack.error;
+    } else if (ack.done) {
+      meta.status = 'ready';
+      if (meta.direction === 'download') meta.size = ack.received;
+    } else {
+      return;
+    }
+    meta.updatedAt = Date.now();
+    await this.saveXfer(meta);
+  }
+
+  /** Fail every in-flight transfer when the agent drops. */
+  private async failPendingXfers(reason: string): Promise<void> {
+    const all = await this.state.storage.list<XferMeta>({ prefix: 'xfer:' });
+    for (const [, meta] of all) {
+      if (meta.status !== 'pending') continue;
+      meta.status = 'failed';
+      meta.error = `agent offline: ${reason}`;
+      meta.updatedAt = Date.now();
+      await this.saveXfer(meta);
+    }
   }
 
   // ─── Disconnect & self-healing ─────────────────────────────────────────
@@ -345,6 +522,7 @@ export class AgentSession {
   private async onAgentDisconnected(reason: string, superseded: boolean): Promise<void> {
     const nodeId = await this.state.storage.get<string>('nodeId') ?? '';
     if (!nodeId) return;
+    await this.failPendingXfers(reason);
     const bridges = await this.loadBridges();
     for (const ptyId of bridges.keys()) {
       terminalStub(this.env, ptyId)

@@ -208,6 +208,7 @@ func (a *Agent) session(ctx context.Context) error {
 					err = conn.WriteText(m.data)
 				}
 				if err != nil {
+					log.Printf("[agent] write pump stopped: %v", err)
 					return
 				}
 			}

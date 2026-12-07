@@ -156,14 +156,20 @@ sequenceDiagram
 
 ### 2.5 文件传输（FILE_TRANSFER）
 
-- **上传**（平面→节点）：`FILE_TRANSFER_REQ{direction:"upload", size}` 后跟 binary `0x02` 块；agent 收满 `size` 字节落盘并回 `FILE_TRANSFER_ACK{done}`。
-- **下载**（节点→平面）：agent 收到 `direction:"download"` 后流式发送块并最终回 `ACK{done}`；平面聚合后经 REST 返回给浏览器（≤6MB）。全程写审计日志。
+AgentSession 在两条 websocket 消息之间会被驱逐，因此传输是**异步**的——不能用一个 HTTP 请求阻塞等待 agent 传完。
+
+- **发起**：`POST /api/nodes/:id/transfers` → DO 在 storage 写入 `XferMeta`，下发 `FILE_TRANSFER_REQ`，立即返回 `202 {transferId}`。
+- **上传**（平面→节点）：DO 按 256KB 切片，binary `0x02` 帧发出；agent 收满 `size` 字节落盘后回 `ACK{done}`，状态转 `ready`。
+- **下载**（节点→平面）：agent 按 256KB 分块回传；DO **每块直接写 R2**（`xfer/{nodeId}/{transferId}/{seq}`），不在内存里聚合。
+- **取回**：`GET /api/nodes/:id/transfers/:tid` 轮询状态；`GET .../content` 从 R2 按序流式拼接返回。
+- **竞态**：hibernation 的 `webSocketMessage` 是并发回调，所有传输状态变更必须经过 DO 内的串行锁（`withXferLock`），否则多个块会读到同一 `seq` 互相覆盖。
+- **边界**：单文件上限 8MB；pending 超过 120s 无进展判失败；agent 掉线时所有 pending 转 `failed`；`ready` 的元数据保留 1 小时后连同 R2 分块一起回收。全程写审计日志。
 
 ## 3. 调度引擎
 
 ### 3.1 Scheduler DO（全局单例）
 
-- **alarm 循环**：每 15s `tick()`（Workers Cron 触发器每分钟也调用 `/tick`，两者幂等）。
+- **tick 驱动**：Workers Cron 触发器每分钟调用 `/tick`，是唯一驱动；`alarm` 只承担 `/kick` 之后的一次性提前 tick（自续循环会让每个 tick 跑两遍，DO duration 翻倍）。
 - **Cron 触发**：5 段表达式（UTC）由纯函数解析器计算 `next_run`；到期即对匹配目标（node/tag/all 在线节点）逐个建任务并派发，Vixie 语义（dom/dow 皆受限时 OR）。
 - **重试队列**：`status='queued' AND retry_at<=now` 的任务重新派发。
 - **保留策略**：每小时清理 8 天前的 metrics 明细（1h/24h/7d 查询按 30s/5m/1h 分桶聚合）。

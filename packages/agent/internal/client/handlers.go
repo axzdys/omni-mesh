@@ -265,7 +265,10 @@ func (a *Agent) runDownload(p protocol.FileTransferReqPayload) {
 		return
 	}
 	var sent int64
-	buf := make([]byte, 48*1024)
+	// 256KB per frame: every chunk is one Durable Object wake-up on the
+	// control plane, so bigger chunks cut transfer cost linearly (websocket
+	// frames up to 1MiB are accepted).
+	buf := make([]byte, 256*1024)
 	for {
 		n, err := f.Read(buf)
 		if n > 0 {
