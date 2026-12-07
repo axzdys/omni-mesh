@@ -19,7 +19,12 @@ export function NodeDetail() {
   const toast = useToast();
   const [range, setRange] = useState<Range>('1h');
   const { data: node, reload: reloadNode } = usePoll<NodeInfo | null>(() => endpoints.node(id!), 15000);
-  const { data: metrics } = usePoll<MetricsData | null>(() => endpoints.metrics(id!, range), 10000, [range]);
+  // Poll cadence follows how much history the chart scans: 1h reads raw 30s
+  // samples, 24h/7d read 5-minute rollups. Keeping this at 10s regardless of
+  // range is what blew the daily D1 rows-read budget when a long view was left
+  // open. Everything here is <=10s of *new* data, so slower is not visible.
+  const metricsPollMs = range === '1h' ? 30_000 : range === '24h' ? 60_000 : 300_000;
+  const { data: metrics } = usePoll<MetricsData | null>(() => endpoints.metrics(id!, range), metricsPollMs, [range]);
   const [execOpen, setExecOpen] = useState(false);
   const [script, setScript] = useState('echo hello-omnimesh && uname -a');
   const [running, setRunning] = useState(false);

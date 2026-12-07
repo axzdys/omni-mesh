@@ -206,23 +206,11 @@ export type MetricsRange = '1h' | '24h' | '7d';
 
 const RANGE_MS: Record<MetricsRange, number> = { '1h': 3600_000, '24h': 86_400_000, '7d': 7 * 86_400_000 };
 
-export async function queryMetrics(db: DB, nodeId: string, range: MetricsRange): Promise<MetricsPoint[]> {
-  const span = RANGE_MS[range] ?? RANGE_MS['1h'];
-  const since = Date.now() - span;
-  // Bucket size (ms): 1h -> 30s, 24h -> 5m, 7d -> 1h. `ts` column is milliseconds.
-  const bucket = range === '1h' ? 30_000 : range === '24h' ? 300_000 : 3_600_000;
-  const res = await db
-    .prepare(
-      `SELECT (ts / ${bucket}) * ${bucket} AS b, AVG(cpu) AS cpu, AVG(mem_used) AS mem_used,
-              AVG(mem_total) AS mem_total, AVG(disk_read_bps) AS disk_read_bps,
-              AVG(disk_write_bps) AS disk_write_bps, AVG(net_in_bps) AS net_in_bps,
-              AVG(net_out_bps) AS net_out_bps, AVG(load1) AS load1
-       FROM metrics WHERE node_id = ? AND ts >= ?
-       GROUP BY b ORDER BY b ASC`,
-    )
-    .bind(nodeId, since)
-    .all();
-  return rows<Record<string, number | null>>(res).map((r) => ({
+/** Granularity of the metrics_rollup table (matches the raw 30s→5m cadence). */
+export const ROLLUP_BUCKET_MS = 300_000;
+
+function toPoints(rs: Record<string, number | null>[]): MetricsPoint[] {
+  return rs.map((r) => ({
     ts: r.b as number, // bucket arithmetic already yields milliseconds
     cpu: r.cpu,
     memUsed: r.mem_used,
@@ -233,6 +221,70 @@ export async function queryMetrics(db: DB, nodeId: string, range: MetricsRange):
     netOutBps: r.net_out_bps,
     load1: r.load1,
   }));
+}
+
+export async function queryMetrics(db: DB, nodeId: string, range: MetricsRange): Promise<MetricsPoint[]> {
+  const span = RANGE_MS[range] ?? RANGE_MS['1h'];
+  const since = Date.now() - span;
+
+  // 1h reads raw samples directly (120 rows per request — cheap and exact).
+  if (range === '1h') {
+    const res = await db
+      .prepare(
+        `SELECT (ts / 30000) * 30000 AS b, AVG(cpu) AS cpu, AVG(mem_used) AS mem_used,
+                AVG(mem_total) AS mem_total, AVG(disk_read_bps) AS disk_read_bps,
+                AVG(disk_write_bps) AS disk_write_bps, AVG(net_in_bps) AS net_in_bps,
+                AVG(net_out_bps) AS net_out_bps, AVG(load1) AS load1
+         FROM metrics WHERE node_id = ? AND ts >= ?
+         GROUP BY b ORDER BY b ASC`,
+      )
+      .bind(nodeId, since)
+      .all();
+    return toPoints(rows<Record<string, number | null>>(res));
+  }
+
+  // 24h / 7d read the 5-minute rollup instead: 288 rows for a day and 2,016
+  // for a week, versus 2,880 / 20,160 raw rows. D1 bills rows *read*, so this
+  // is what keeps an open dashboard inside the free tier's 5M/day.
+  const groupMs = range === '24h' ? ROLLUP_BUCKET_MS : 3_600_000;
+  const res = await db
+    .prepare(
+      `SELECT (bucket_ts / ${groupMs}) * ${groupMs} AS b, AVG(cpu) AS cpu, AVG(mem_used) AS mem_used,
+              AVG(mem_total) AS mem_total, AVG(disk_read_bps) AS disk_read_bps,
+              AVG(disk_write_bps) AS disk_write_bps, AVG(net_in_bps) AS net_in_bps,
+              AVG(net_out_bps) AS net_out_bps, AVG(load1) AS load1
+       FROM metrics_rollup WHERE node_id = ? AND bucket_ts >= ?
+       GROUP BY b ORDER BY b ASC`,
+    )
+    .bind(nodeId, since)
+    .all();
+  return toPoints(rows<Record<string, number | null>>(res));
+}
+
+/**
+ * Fold raw samples into 5-minute rollups. Runs from the scheduler tick; the
+ * window is re-aggregated on overlap so a late sample still lands in the right
+ * bucket.
+ */
+export async function rollupMetrics(db: DB, sinceMs: number): Promise<void> {
+  await db
+    .prepare(
+      `INSERT OR REPLACE INTO metrics_rollup
+         (node_id, bucket_ts, cpu, mem_used, mem_total, disk_read_bps, disk_write_bps,
+          net_in_bps, net_out_bps, load1, samples)
+       SELECT node_id, (ts / ${ROLLUP_BUCKET_MS}) * ${ROLLUP_BUCKET_MS},
+              AVG(cpu), AVG(mem_used), AVG(mem_total),
+              AVG(disk_read_bps), AVG(disk_write_bps),
+              AVG(net_in_bps), AVG(net_out_bps), AVG(load1), COUNT(*)
+       FROM metrics WHERE ts >= ?
+       GROUP BY node_id, (ts / ${ROLLUP_BUCKET_MS}) * ${ROLLUP_BUCKET_MS}`,
+    )
+    .bind(sinceMs)
+    .run();
+}
+
+export async function pruneMetricsRollup(db: DB, keepMs: number): Promise<void> {
+  await db.prepare('DELETE FROM metrics_rollup WHERE bucket_ts < ?').bind(Date.now() - keepMs).run();
 }
 
 export async function latestMetrics(db: DB, nodeId: string): Promise<MetricsRow | null> {
