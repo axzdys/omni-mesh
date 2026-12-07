@@ -69,7 +69,7 @@ export async function raiseAlert(
   secret: string,
   a: { level: 'info' | 'warn' | 'error'; title: string; message: string; nodeId?: string | null },
 ): Promise<void> {
-  await addAlert(db, a);
+  const alertId = await addAlert(db, a);
   const cfg = await getWebhookConfig(db, secret);
   if (cfg.type === 'none') return;
   let sent: { ok: boolean; error?: string } = { ok: false, error: 'unconfigured' };
@@ -83,7 +83,9 @@ export async function raiseAlert(
   }
   // alerts are marked notified best-effort regardless (row-level flag)
   if (sent.ok) {
-    await markAlertNotified(db, crypto.randomUUID()).catch(() => {});
+    // mark the row we just wrote — previously a random UUID was marked, so
+    // every alert stayed notified=0 even when the push succeeded
+    await markAlertNotified(db, alertId).catch(() => {});
   }
 }
 

@@ -622,11 +622,13 @@ export async function listAudit(db: DB, f: AuditFilter): Promise<{ entries: Reco
   return { entries: rows(res), total };
 }
 
-export async function addAlert(db: DB, a: { level: 'info' | 'warn' | 'error'; title: string; message: string; nodeId?: string | null }): Promise<void> {
+export async function addAlert(db: DB, a: { level: 'info' | 'warn' | 'error'; title: string; message: string; nodeId?: string | null }): Promise<string> {
+  const id = crypto.randomUUID();
   await db
     .prepare('INSERT INTO alerts (id, ts, level, title, message, node_id, notified) VALUES (?, ?, ?, ?, ?, ?, 0)')
-    .bind(crypto.randomUUID(), Date.now(), a.level, a.title, a.message, a.nodeId ?? null)
+    .bind(id, Date.now(), a.level, a.title, a.message, a.nodeId ?? null)
     .run();
+  return id;
 }
 
 export async function listAlerts(db: DB, limit = 20): Promise<Record<string, unknown>[]> {
