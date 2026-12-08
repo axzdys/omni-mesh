@@ -258,7 +258,7 @@ export function Settings() {
 
       {/* File transfer */}
       <Card>
-        <CardHeader title="文件传输测试" subtitle="通过 FILE_TRANSFER 协议通道在任意在线节点上传/下载小文件（≤6MB）" icon={<FolderOpen className="h-4 w-4 text-violet-300" />} />
+        <CardHeader title="文件传输测试" subtitle="通过 FILE_TRANSFER 协议通道在任意在线节点上传/下载小文件（≤8MB）" icon={<FolderOpen className="h-4 w-4 text-violet-300" />} />
         <div className="p-4 space-y-3">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
