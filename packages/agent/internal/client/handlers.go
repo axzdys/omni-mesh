@@ -142,32 +142,76 @@ func (a *Agent) startExecTask(p protocol.ExecReqPayload) {
 
 // ─── PTY ─────────────────────────────────────────────────────────────────
 
+// How many shells a single browser terminal may burn through before the agent
+// gives up and reports the session closed.
+const ptyReviveMax = 3
+
 func (a *Agent) openPty(p protocol.PtyOpenPayload) {
-	s, err := a.ptyMgr.Open(p.PtyID, p.Cols, p.Rows, p.Shell)
-	if err != nil {
-		log.Printf("[agent] pty open %s: %v", p.PtyID, err)
-		env, _ := protocol.NewEnvelope(protocol.TypePtyClosed, protocol.PtyClosedPayload{PtyID: p.PtyID, Reason: err.Error()})
-		a.sendEnvelope(env)
-		return
-	}
-	go func() {
+	// The lifetime of a shell is measured from the attach, not from when the
+	// PTY finishes opening: the ConPTY probe can burn 2.5s before falling back
+	// to a pipe, and counting that as shell lifetime made a 6s-old shell look
+	// 3s old and get respawned on a normal exit.
+	go a.runPty(p, ptyReviveMax, time.Now())
+}
+
+// runPty owns the shell behind one browser terminal. When that shell exits —
+// ConPTY clients can die on attach, and a user can type "exit" — it spawns a
+// fresh one under the same pty id and tells the viewer, instead of emitting
+// pty_closed. A session whose pipe is closed but whose socket still looks
+// connected silently swallows every keystroke, which reads as "the terminal is
+// broken" rather than "the shell ended".
+//
+// A session that is superseded by a newer attach (same id) is left alone: the
+// newer runPty already owns the id.
+func (a *Agent) runPty(p protocol.PtyOpenPayload, reviveLeft int, attachedAt time.Time) {
+	openedAt := attachedAt
+	for {
+		s, err := a.ptyMgr.Open(p.PtyID, p.Cols, p.Rows, p.Shell)
+		if err != nil {
+			log.Printf("[agent] pty open %s: %v", p.PtyID, err)
+			env, _ := protocol.NewEnvelope(protocol.TypePtyClosed, protocol.PtyClosedPayload{PtyID: p.PtyID, Reason: err.Error()})
+			a.sendEnvelope(env)
+			return
+		}
 		buf := make([]byte, 4096)
 		for {
-			n, err := s.Read(buf)
+			n, rerr := s.Read(buf)
 			if n > 0 {
 				a.sendOut(outMsg{
 					data:   protocol.EncodeBinaryFrame(protocol.KindPtyData, p.PtyID, buf[:n]),
 					binary: true,
 				})
 			}
-			if err != nil {
+			if rerr != nil {
 				break
 			}
 		}
+
+		// Superseded or already torn down by someone else: stop quietly.
+		if cur, ok := a.ptyMgr.Get(p.PtyID); !ok || cur != s {
+			return
+		}
 		_ = a.ptyMgr.Close(p.PtyID)
-		env, _ := protocol.NewEnvelope(protocol.TypePtyClosed, protocol.PtyClosedPayload{PtyID: p.PtyID, Reason: "process exited"})
-		a.sendEnvelope(env)
-	}()
+
+		// A shell that ran normally and then ended (the user typed exit, or the
+		// process finished) should close the terminal, not respawn behind the
+		// user's back. Only an immediate death counts as a broken shell.
+		if time.Since(openedAt) > 5*time.Second || reviveLeft <= 0 {
+			env, _ := protocol.NewEnvelope(protocol.TypePtyClosed, protocol.PtyClosedPayload{PtyID: p.PtyID, Reason: "process exited"})
+			a.sendEnvelope(env)
+			return
+		}
+		reviveLeft--
+
+		log.Printf("[agent] pty %s exited; respawning (%d revives left)", p.PtyID, reviveLeft)
+		a.sendOut(outMsg{
+			data: protocol.EncodeBinaryFrame(protocol.KindPtyData, p.PtyID,
+				[]byte("\r\n[omni] shell 已退出，已自动重开新会话。\r\n\r\n")),
+			binary: true,
+		})
+		time.Sleep(150 * time.Millisecond)
+		openedAt = time.Now()
+	}
 }
 
 // ─── File transfers ──────────────────────────────────────────────────────
