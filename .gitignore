@@ -11,3 +11,8 @@ packages/control-plane/public/
 packages/agent/nul
 *.exe
 *.exe~
+
+# Local secrets and throwaway test harnesses. .omni-lab holds the production
+# ADMIN_PASSWORD / AUTH_SECRET / registration key — must never reach a public repo.
+.omni-lab/
+.workbuddy/
